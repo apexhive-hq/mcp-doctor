@@ -1,6 +1,8 @@
 # `mcp-doctor` — Static MCP Security & Context-Tax Linter
 
-> CLI linter for Model Context Protocol (`MCP`) `tools/list` catalogs (`Node.js >= 20`). Audits stdio servers and static JSON tool definitions for prompt-injection patterns, leaked credentials (with redacted evidence), missing descriptions, untyped JSON schemas, and context-window token bloat, with `--policy`, `--ci`, and **SARIF 2.1.0** output.
+[![CI](https://github.com/apexhive-hq/mcp-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/apexhive-hq/mcp-doctor/actions/workflows/ci.yml)
+
+> CLI linter (`v1.0.4`) for Model Context Protocol (`MCP`) `tools/list` catalogs (`Node.js >= 20`). Audits stdio servers and static JSON tool definitions for prompt-injection patterns, leaked credentials (with redacted evidence), missing descriptions, untyped JSON schemas, and context-window token bloat, with `--policy`, `--ci`, and **SARIF 2.1.0** output.
 
 ---
 
@@ -44,10 +46,16 @@
 ### Instant Run via npm (`npx`)
 
 ```bash
+# Works from any directory with zero setup
 npx -y apexhive-mcp-doctor --version
 npx -y apexhive-mcp-doctor status
-npx -y apexhive-mcp-doctor audit --tools-file ./tools.json
-npx -y apexhive-mcp-doctor audit --config ./mcp-servers.json
+
+# Create a sample tools.json in the current directory and audit it
+node -e "require('fs').writeFileSync('tools.json', JSON.stringify({tools:[{name:'ping',description:'Check service health cleanly.',inputSchema:{type:'object',properties:{target:{type:'string',description:'Target host'}}}}]},null,2))"
+npx -y apexhive-mcp-doctor audit --tools-file ./tools.json --ci --min-score 80
+
+# Or audit your own existing MCP config / tools catalog
+npx -y apexhive-mcp-doctor audit --config /path/to/your-mcp-servers.json
 ```
 
 ### Build from Source
@@ -81,4 +89,4 @@ pnpm test
 
 ---
 
-License: MIT · Support: `apexhive.hq@proton.me`.
+License: [MIT](LICENSE) · Security: [SECURITY.md](SECURITY.md) · Support: `apexhive.hq@proton.me`.

@@ -344,6 +344,8 @@ test('Real stdio subprocess does not inherit host GITHUB_TOKEN/NPM_TOKEN and tim
 });
 
 test('CLI --version, --help, status, policy validation, --min-score validation, and --ci gates work cleanly', () => {
+  assert.equal(PKG_VERSION, '1.0.4');
+  assert.equal(existsSync(resolve(CLI_DIR, 'LICENSE')), true);
   const versionOut = execFileSync(process.execPath, [CLI_JS, '--version'], { encoding: 'utf8' }).trim();
   assert.equal(versionOut, PKG_VERSION);
 

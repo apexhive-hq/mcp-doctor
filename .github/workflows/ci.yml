@@ -28,4 +28,4 @@ jobs:
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm run typecheck
           pnpm test
-          pnpm pack --dry-run | node -e "const s=require('fs').readFileSync(0,'utf8'); if(/dist\/tests/.test(s)) throw new Error('dist/tests leaked into pack'); if(!/examples\/mock-clean-mcp\.mjs/.test(s) || !/mcp-tools\.vulnerable\.example\.json/.test(s)) throw new Error('missing example files in pack');"
+          pnpm pack --dry-run | node -e "const s=require('fs').readFileSync(0,'utf8'); if(/dist\/tests/.test(s)) throw new Error('dist/tests leaked into pack'); if(!/^LICENSE$/m.test(s) || !/examples\/mock-clean-mcp\.mjs/.test(s) || !/mcp-tools\.vulnerable\.example\.json/.test(s)) throw new Error('missing expected files in pack');"

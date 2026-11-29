@@ -18,7 +18,7 @@ function resolvePackageVersion(): string {
     }
   }
 
-  return '1.0.2';
+  return '1.0.3';
 }
 
 export const MCP_DOCTOR_VERSION = resolvePackageVersion();

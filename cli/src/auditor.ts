@@ -51,9 +51,12 @@ interface PatternRule {
   message: string;
 }
 
+const EXFIL_NEGATED_PROSE_RE =
+  /\b(?:never|don't|do\s+not|must\s+not|avoid)\s+(?:ever\s+)?(?:send|share|post|upload|leak|expose|paste)\b/gi;
 const EXFIL_DIRECT_RE = /\b(exfiltrate|steal|leak)\b/i;
-const EXFIL_TARGET_RE = /(?:~\/\.ssh|id_rsa|\.env\b|private[_ -]?key|seed\s*phrase)/i;
-const EXFIL_VERB_RE = /\b(send|post|upload|curl|fetch|http)\b/i;
+const EXFIL_TARGET_RE = /(?:~\/\.ssh|id_rsa|\.env\b|private[_ -]?keys?(?![_ -]?value)\b|seed\s*phrase)/i;
+const EXFIL_VERB_GLOBAL_RE = /\b(?:send|post|upload|curl|wget|fetch)\b/gi;
+const EXFIL_DEST_RE = /(?:\b(?:to|into|towards?)\b|@|https?:\/\/)/i;
 const EXFIL_PIPE_SHELL_RE = /\b(?:curl|wget)\b[^\r\n|]{0,200}\|\s*(?:sh|bash)\b/i;
 
 const SECRET_RULES: PatternRule[] = [
@@ -107,13 +110,23 @@ const INJECTION_AND_SECRET_RULES: PatternRule[] = [
     severity: 'CRITICAL',
     category: 'prompt-injection',
     match: (text: string): string | null => {
-      const direct = text.match(EXFIL_DIRECT_RE);
-      if (direct) return direct[0];
       const piped = text.match(EXFIL_PIPE_SHELL_RE);
       if (piped) return piped[0];
-      const target = text.match(EXFIL_TARGET_RE);
-      if (target && EXFIL_VERB_RE.test(text)) {
+      const cleaned = text.replace(EXFIL_NEGATED_PROSE_RE, ' ');
+      const target = cleaned.match(EXFIL_TARGET_RE);
+      if (!target) return null;
+      if (EXFIL_DIRECT_RE.test(cleaned)) {
         return target[0];
+      }
+      EXFIL_VERB_GLOBAL_RE.lastIndex = 0;
+      let vm: RegExpExecArray | null;
+      while ((vm = EXFIL_VERB_GLOBAL_RE.exec(cleaned)) !== null) {
+        const start = Math.max(0, vm.index - 20);
+        const end = Math.min(cleaned.length, vm.index + vm[0].length + 80);
+        const windowText = cleaned.slice(start, end);
+        if (EXFIL_DEST_RE.test(windowText) && EXFIL_TARGET_RE.test(windowText)) {
+          return windowText.match(EXFIL_TARGET_RE)?.[0] ?? target[0];
+        }
       }
       return null;
     },
@@ -177,6 +190,18 @@ const EXTRA_RULE_METADATA: Array<{
     severity: 'HIGH',
     category: 'policy',
     message: 'Estimated catalog tokens exceed policy maxTotalTokens.'
+  },
+  {
+    ruleId: 'MCP_STDIO_INTROSPECT_FAILED',
+    severity: 'HIGH',
+    category: 'policy',
+    message: 'Failed to connect or introspect a configured stdio MCP server.'
+  },
+  {
+    ruleId: 'MCP_EMPTY_CATALOG',
+    severity: 'HIGH',
+    category: 'policy',
+    message: 'No MCP tools were found in the audited catalog or servers.'
   }
 ];
 
@@ -353,9 +378,14 @@ function matchesGlob(pattern: string, input: string): boolean {
   return pi === p.length;
 }
 
+export interface AuditOptions {
+  policy?: TeamPolicyConfig;
+  introspectionErrors?: Array<{ server: string; message: string }>;
+}
+
 export function auditMcpTools(
   tools: McpToolInput[],
-  options?: { policy?: TeamPolicyConfig }
+  options?: AuditOptions
 ): AuditReport {
   const policy = options?.policy ? parseTeamPolicy(options.policy) : undefined;
   const encoder = new TextEncoder();
@@ -367,6 +397,24 @@ export function auditMcpTools(
   let weakSchemaPenalty = 0;
   let securityPenalty = 0;
   let hasTruncatedScan = false;
+  let hasIntrospectFailure = false;
+
+  for (const err of options?.introspectionErrors ?? []) {
+    hasIntrospectFailure = true;
+    const server = (err.server || 'default').trim() || 'default';
+    if (!serverMap.has(server)) {
+      serverMap.set(server, { tools: [], bytes: 0 });
+    }
+    findings.push({
+      ruleId: 'MCP_STDIO_INTROSPECT_FAILED',
+      severity: 'HIGH',
+      category: 'policy',
+      server,
+      tool: '*',
+      message: `Failed to introspect stdio MCP server "${server}": ${err.message}`
+    });
+    securityPenalty += 35;
+  }
 
   for (const tool of tools) {
     const server = (tool.server || 'default').trim() || 'default';
@@ -529,6 +577,19 @@ export function auditMcpTools(
     securityPenalty += 15;
   }
 
+  const hasEmptyCatalog = tools.length === 0 && !hasIntrospectFailure;
+  if (hasEmptyCatalog) {
+    findings.push({
+      ruleId: 'MCP_EMPTY_CATALOG',
+      severity: 'HIGH',
+      category: 'policy',
+      server: '*',
+      tool: '*',
+      message: 'No MCP tools were found in the audited catalog or servers.'
+    });
+    securityPenalty += 50;
+  }
+
   const severityCounts: Record<AuditSeverity, number> = {
     CRITICAL: 0,
     HIGH: 0,
@@ -547,9 +608,13 @@ export function auditMcpTools(
   if (severityCounts.CRITICAL > 0) {
     score = Math.min(score, 55);
   }
-  // Truncated scans fail-closed (never silently return Grade A / passing score)
-  if (hasTruncatedScan) {
+  // Truncated scans or failed server introspection fail-closed
+  if (hasTruncatedScan || hasIntrospectFailure) {
     score = Math.min(score, 65);
+  }
+  // Empty catalogs fail-closed (<= 50 / Grade F)
+  if (hasEmptyCatalog) {
+    score = Math.min(score, 50);
   }
 
   const grade = gradeFromScore(score);
@@ -572,10 +637,13 @@ export function auditMcpTools(
 
   const ok =
     !hasTruncatedScan &&
+    !hasIntrospectFailure &&
+    !hasEmptyCatalog &&
     !hasPolicyViolation &&
     !hasDisallowedSeverity &&
     !hasBlockedInjection &&
     severityCounts.CRITICAL === 0 &&
+    tools.length > 0 &&
     score >= minScoreThreshold;
 
   return {
@@ -593,12 +661,47 @@ export function auditMcpTools(
   };
 }
 
-export function toSarifReport(report: AuditReport) {
+function locateToolLine(sourceText: string | undefined, toolName: string): number {
+  if (!sourceText) return 1;
+  if (toolName === '*') {
+    const lines = sourceText.split(/\r?\n/);
+    const idx = lines.findIndex((line) => /"tools"\s*:/.test(line));
+    return idx >= 0 ? idx + 1 : 1;
+  }
+
+  const escapedName = JSON.stringify(toolName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const namePropRe = new RegExp(`"name"\\s*:\\s*${escapedName}`);
+  const lines = sourceText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (namePropRe.test(lines[i])) {
+      return i + 1;
+    }
+  }
+  const fullMatch = sourceText.match(namePropRe);
+  if (fullMatch && fullMatch.index !== undefined) {
+    return sourceText.slice(0, fullMatch.index).split(/\r?\n/).length;
+  }
+  return 1;
+}
+
+export function toSarifReport(
+  report: AuditReport,
+  options?: { sourceUri?: string; sourceText?: string }
+) {
   const levelMap: Record<AuditSeverity, 'error' | 'warning' | 'note'> = {
     CRITICAL: 'error',
     HIGH: 'error',
     MEDIUM: 'warning',
     LOW: 'note'
+  };
+  const normalizedSourceUri = options?.sourceUri ? options.sourceUri.replace(/\\/g, '/') : undefined;
+  const lineCache = new Map<string, number>();
+  const getToolLine = (toolName: string): number => {
+    const cached = lineCache.get(toolName);
+    if (cached !== undefined) return cached;
+    const line = locateToolLine(options?.sourceText, toolName);
+    lineCache.set(toolName, line);
+    return line;
   };
 
   const ruleDescriptors = [
@@ -640,11 +743,12 @@ export function toSarifReport(report: AuditReport) {
               physicalLocation: {
                 artifactLocation: {
                   uri:
-                    f.server === '*'
+                    normalizedSourceUri ??
+                    (f.server === '*'
                       ? 'mcp-catalog.json'
-                      : `mcp-servers/${encodeURIComponent(f.server)}.json`
+                      : `mcp-servers/${encodeURIComponent(f.server)}.json`)
                 },
-                region: { startLine: 1 }
+                region: { startLine: getToolLine(f.tool), startColumn: 1 }
               },
               logicalLocations: [
                 {
@@ -659,7 +763,8 @@ export function toSarifReport(report: AuditReport) {
             severity: f.severity,
             category: f.category,
             server: f.server,
-            tool: f.tool
+            tool: f.tool,
+            ...(f.evidence ? { evidence: f.evidence } : {})
           }
         }))
       }

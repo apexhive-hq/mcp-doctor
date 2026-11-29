@@ -4,6 +4,9 @@ import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 const modeArg = process.argv.find((a) => a.startsWith('--mode='));
 const mode = modeArg ? modeArg.slice('--mode='.length) : 'clean';
+if (process.argv.includes('--emit-stderr')) {
+  process.stderr.write('MOCK_STDERR_MARKER\n');
+}
 
 function buildTools() {
   if (mode === 'bloated') {

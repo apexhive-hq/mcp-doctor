@@ -1,6 +1,6 @@
 {
   "name": "apexhive-mcp-doctor",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Static CLI security, prompt-injection, secret-leak, and context-tax linter (MIT) for stdio MCP servers and JSON tool catalogs.",
   "license": "MIT",
   "repository": {
@@ -16,9 +16,11 @@
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
   "files": [
-    "dist",
+    "dist/src",
+    "examples",
     "README.md",
     "mcp-tools.example.json",
+    "mcp-tools.vulnerable.example.json",
     "mcp-doctor.config.example.json",
     "mcp-doctor.policy.example.json"
   ],

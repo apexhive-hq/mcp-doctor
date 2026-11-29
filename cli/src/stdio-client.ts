@@ -1,7 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
+import { readJsonFile } from './fs-utils.js';
 import type { McpToolInput } from './types.js';
 import { MCP_DOCTOR_VERSION } from './version.js';
 
@@ -27,9 +27,17 @@ export interface StdioServerSpec {
   cwd?: string;
 }
 
+export interface StdioIntrospectionError {
+  server: string;
+  message: string;
+}
+
 export interface IntrospectStdioOptions {
   timeoutMs?: number;
   envAllowlist?: string[];
+  verbose?: boolean;
+  continueOnError?: boolean;
+  onError?: (failure: StdioIntrospectionError) => void;
 }
 
 export function buildSafeSubprocessEnv(
@@ -69,7 +77,8 @@ export function buildSafeSubprocessEnv(
 export function loadServerSpecsFromConfig(configPath: string): StdioServerSpec[] {
   const absPath = isAbsolute(configPath) ? configPath : resolve(process.cwd(), configPath);
   const configDir = dirname(absPath);
-  const parsed = JSON.parse(readFileSync(absPath, 'utf8')) as {
+  const { parsed: raw } = readJsonFile(configPath, 'Config file');
+  const parsed = raw as {
     servers?: StdioServerSpec[];
     mcpServers?: Record<
       string,
@@ -77,14 +86,14 @@ export function loadServerSpecsFromConfig(configPath: string): StdioServerSpec[]
     >;
   };
 
-  if (Array.isArray(parsed.servers)) {
+  if (parsed && Array.isArray(parsed.servers)) {
     return parsed.servers.map((s) => ({
       ...s,
       cwd: s.cwd ? (isAbsolute(s.cwd) ? s.cwd : resolve(configDir, s.cwd)) : configDir
     }));
   }
 
-  if (parsed.mcpServers && typeof parsed.mcpServers === 'object') {
+  if (parsed && parsed.mcpServers && typeof parsed.mcpServers === 'object') {
     return Object.entries(parsed.mcpServers).map(([name, cfg]) => ({
       name,
       command: cfg.command,
@@ -98,11 +107,45 @@ export function loadServerSpecsFromConfig(configPath: string): StdioServerSpec[]
   throw new Error('Config JSON must define either "servers" array or "mcpServers" object.');
 }
 
-export async function introspectStdioServers(
+async function closeClientBounded(
+  client: Client,
+  transport: StdioClientTransport,
+  timedOut: boolean
+): Promise<void> {
+  const pid = transport.pid;
+  if (timedOut && pid) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      // Ignore if process already exited
+    }
+  }
+
+  const closePromise = client.close().catch(() => {});
+  const maxWaitMs = timedOut ? 300 : 2500;
+  await Promise.race([
+    closePromise,
+    new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, maxWaitMs);
+      t.unref?.();
+    })
+  ]);
+
+  if (timedOut && pid && transport.pid === pid) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // Ignore if process already exited
+    }
+  }
+}
+
+export async function introspectStdioServersWithErrors(
   specs: StdioServerSpec[],
   options?: IntrospectStdioOptions
-): Promise<McpToolInput[]> {
+): Promise<{ tools: McpToolInput[]; errors: StdioIntrospectionError[] }> {
   const allTools: McpToolInput[] = [];
+  const errors: StdioIntrospectionError[] = [];
   const timeoutMs = options?.timeoutMs ?? DEFAULT_STDIO_TIMEOUT_MS;
 
   for (const spec of specs) {
@@ -120,10 +163,11 @@ export async function introspectStdioServers(
       args: spec.args,
       env: buildSafeSubprocessEnv(spec.env, mergedAllowlist),
       cwd: spec.cwd,
-      stderr: 'ignore'
+      stderr: options?.verbose ? 'inherit' : 'ignore'
     });
 
     let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
     const runPromise = (async () => {
       await client.connect(transport);
       return await client.listTools();
@@ -132,6 +176,7 @@ export async function introspectStdioServers(
 
     const timeoutPromise = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
+        timedOut = true;
         reject(new Error(`Timed out after ${timeoutMs}ms initializing stdio MCP server "${spec.name}".`));
       }, timeoutMs);
       timer.unref?.();
@@ -147,10 +192,26 @@ export async function introspectStdioServers(
           inputSchema: tool.inputSchema as Record<string, unknown> | undefined
         });
       }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const failure = { server: spec.name, message };
+      errors.push(failure);
+      options?.onError?.(failure);
     } finally {
       if (timer) clearTimeout(timer);
-      await client.close().catch(() => {});
+      await closeClientBounded(client, transport, timedOut);
     }
   }
-  return allTools;
+  return { tools: allTools, errors };
+}
+
+export async function introspectStdioServers(
+  specs: StdioServerSpec[],
+  options?: IntrospectStdioOptions
+): Promise<McpToolInput[]> {
+  const { tools, errors } = await introspectStdioServersWithErrors(specs, options);
+  if (errors.length > 0 && !options?.continueOnError && !options?.onError) {
+    throw new Error(errors[0].message);
+  }
+  return tools;
 }
